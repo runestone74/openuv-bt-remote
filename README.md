@@ -131,3 +131,7 @@ make flipper
 ## Placeholders
 
 Examples use generic names such as `N0CALL-9`. Do not put a personal callsign, pager ID, or secret in the saved button map.
+
+## Support
+
+If you find this project useful and want to support ongoing development, you can [buy me a coffee on Ko-fi](https://ko-fi.com/runestone74).
