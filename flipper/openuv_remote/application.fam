@@ -1,0 +1,17 @@
+App(
+    appid="openuv_remote",
+    name="OpenUV Remote",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="openuv_remote_app",
+    requires=["gui", "bt", "storage"],
+    stack_size=4 * 1024,
+    fap_category="Bluetooth",
+    fap_description="Bluetooth remote for the OpenUV BT Remote radio app",
+    fap_version="1.0",
+    sources=[
+        "openuv_remote.c",
+        "remote_ble.c",
+        "remote_proto.c",
+        "gray.c",
+    ],
+)

@@ -1,0 +1,6 @@
+build/
+flipper/openuv_remote/dist/
+flipper/openuv_remote/.ufbt/
+flipper/openuv_remote/.vscode/
+*.fap
+*.elf
