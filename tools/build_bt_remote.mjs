@@ -47,14 +47,20 @@ const fs = baseFS({ ...files, ...libs, ...sourcesOf(code) }, inc);
 const log = [];
 const layout = layoutOf(+(/#define MAP_LAYOUT\s+(\d+)u/.exec(files['src/module/map.h'] || '')?.[1]));
 const shelf = { run: layout.run, len: 0x4000, free: 255, of: 255, max: 32, big: layout.big, blen: 0xC000 };
-const built = await buildUser({
-  files,
-  code,
-  have: { mods: [], ext: [], all: [], shelf },
-  log: l => log.push(l),
-  compile: async job => compile(module, fs, job),
-  link: async (plan, objs) => link(module, fs, plan, objs),
-});
+let built;
+try {
+  built = await buildUser({
+    files,
+    code,
+    have: { mods: [], ext: [], all: [], shelf },
+    log: l => log.push(l),
+    compile: async job => compile(module, fs, job),
+    link: async (plan, objs) => link(module, fs, plan, objs),
+  });
+} catch (err) {
+  if (log.length) console.error(log.join('\n'));
+  throw err;
+}
 
 mkdirSync(join(root, 'build'), { recursive: true });
 const out = join(root, 'build/bt_remote.bin');
@@ -62,3 +68,4 @@ writeFileSync(out, built.data);
 console.log(`BT Remote: ${built.name}, ${built.size} bytes, id ${built.id}`);
 console.log(out);
 if (log.length) console.log(log.join('\n'));
+

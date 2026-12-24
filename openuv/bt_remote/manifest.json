@@ -1,9 +1,9 @@
 {
   "name": "BT REMOTE",
   "title": "BT Remote",
-  "version": "1.0",
+  "version": "1.1",
   "category": "Bluetooth",
-  "description": "Finds a nearby Bluetooth remote that advertises the BT Remote service, mirrors this app's colour radio screen, and applies the remote's keys, including hold-to-talk PTT.",
+  "description": "Finds a nearby Bluetooth remote that advertises the BT Remote service, mirrors this app's colour radio screen with consistent snapshots, and applies the remote's keys, including hold-to-talk PTT.",
   "system": "1.0.25",
   "needs": "BT_Raw",
   "sources": [

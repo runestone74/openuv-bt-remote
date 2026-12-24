@@ -19,11 +19,14 @@ void *memset(void *to, int v, size_t n);
 static const uint8_t SVC_UUID[16] = RP_SVC_UUID_LE;
 static const uint8_t CHR_UUID[16] = RP_CHR_UUID_LE;
 
-#define RING_N     1024u
-#define TXQ_N      768u
-#define L2_MAX     128u
-#define RXQ_N      4u
-#define CONN_HOW_0 36u  /* 45 ms interval */
+#define RING_N      2048u
+#define TXQ_N       1024u
+#define L2_MAX      256u
+#define RXQ_N       4u
+#define CONN_INT    12u   /* 15 ms interval */
+#define ATT_MTU_MAX 247u
+#define ATT_MTU_MIN 23u
+#define TX_WINDOW   6u
 
 enum { K_MORE, K_FIRST, K_UP, K_DOWN };
 
@@ -52,6 +55,7 @@ typedef struct {
 	uint8_t  trying;
 	uint8_t  sent, done;
 	uint8_t  want[7];
+	uint16_t mtu;
 	uint32_t since;
 	uint32_t try_ms;
 	uint32_t next_scan;
@@ -93,7 +97,7 @@ static bool acl_cb(const uint8_t *p, uint16_t size)
 {
 	unsigned n = size < 4u ? 0u : (unsigned)(p[2] | p[3] << 8);
 
-	if (n && n + 4u <= size && n < 120u)
+	if (n && n + 4u <= size && n < 252u)
 		put_ring((p[1] & 0x30u) != 0x10u ? K_FIRST : K_MORE, p, p + 4, n);
 	return true;
 }
@@ -163,7 +167,7 @@ static void pump_tx(void)
 		uint16_t left = first ? (uint16_t)(4u + (f[0] | f[1] << 8)) : R->tx_left;
 		uint16_t n = left > 27u ? 27u : left;
 
-		if ((uint8_t)(R->sent - R->done) >= 4u)
+		if ((uint8_t)(R->sent - R->done) >= TX_WINDOW)
 			break;
 		b[0] = (uint8_t)R->handle;
 		b[1] = (uint8_t)(R->handle >> 8 | (first ? 0 : 0x10));
@@ -211,7 +215,7 @@ static void start_discover(void)
 	q[0] = 0x00;
 	q[1] = 0x28;
 	memcpy(q + 2, SVC_UUID, 16);
-	ask(ST_MTU, 0x02, 23, 0, 0, 0);
+	ask(ST_MTU, 0x02, ATT_MTU_MAX, 0, 0, 0);
 	(void)q;
 	/* MTU response continues discovery. */
 }
@@ -223,6 +227,12 @@ static void on_att_reply(const uint8_t *p, unsigned n)
 
 	if (R->stage == ST_MTU && (p[0] == 3 || p[0] == 1)) {
 		uint8_t q[18];
+		if (p[0] == 3 && n >= 3u) {
+			uint16_t peer = (uint16_t)(p[1] | p[2] << 8);
+			if (peer < ATT_MTU_MIN)
+				peer = ATT_MTU_MIN;
+			R->mtu = peer < ATT_MTU_MAX ? peer : ATT_MTU_MAX;
+		}
 		q[0] = 0x00;
 		q[1] = 0x28;
 		memcpy(q + 2, SVC_UUID, 16);
@@ -299,7 +309,11 @@ static void on_att(const uint8_t *p, unsigned n)
 	if (!R || n < 1u)
 		return;
 	if (p[0] == 0x02 && n >= 3u) {
-		uint8_t rsp[3] = { 3, 23, 0 };
+		uint16_t peer = (uint16_t)(p[1] | p[2] << 8);
+		uint8_t rsp[3] = { 3, (uint8_t)ATT_MTU_MAX, 0 };
+		if (peer < ATT_MTU_MIN)
+			peer = ATT_MTU_MIN;
+		R->mtu = peer < ATT_MTU_MAX ? peer : ATT_MTU_MAX;
 		att_send(rsp, 3);
 		return;
 	}
@@ -372,6 +386,7 @@ static void drain_ring(uint32_t now)
 			R->since = now;
 			R->state = BLE_DISCOVER;
 			R->sent = R->done = 0;
+			R->mtu = ATT_MTU_MIN;
 			start_discover();
 		} else if (kind == K_DOWN) {
 			if (R->trying)
@@ -441,7 +456,7 @@ static void scan_tick(uint32_t now)
 		R->want[0] = r.addr_type;
 		memcpy(R->want + 1, addr_le, 6);
 		{
-			static const uint8_t HOW[6] = { CONN_HOW_0, 0, 0, 0, 0x90, 1 };
+			static const uint8_t HOW[6] = { CONN_INT, 0, 0, 0, 0x90, 1 };
 			R->trying = 1;
 			R->try_ms = now;
 			R->state = BLE_CONNECTING;
@@ -473,6 +488,7 @@ bool ble_link_start(void)
 	}
 	R->state = BLE_SCAN;
 	R->next_scan = 0;
+	R->mtu = ATT_MTU_MIN;
 	return true;
 }
 
@@ -516,21 +532,31 @@ bool ble_link_ready(void)
 	return R && R->up && R->stage == ST_READY;
 }
 
+unsigned ble_link_payload_max(void)
+{
+	uint16_t mtu = (R && R->mtu >= ATT_MTU_MIN) ? R->mtu : ATT_MTU_MIN;
+	return (unsigned)(mtu - 3u);
+}
+
 bool ble_link_send(const uint8_t *msg, unsigned n)
 {
 	unsigned off = 0;
 	unsigned need = 0;
+	unsigned chunk;
 
 	if (!ble_link_ready() || !msg || !n)
 		return false;
-	for (off = 0; off < n; off += 20u) {
-		unsigned k = n - off > 20u ? 20u : n - off;
+	chunk = ble_link_payload_max();
+	if (chunk < 20u)
+		chunk = 20u;
+	for (off = 0; off < n; off += chunk) {
+		unsigned k = n - off > chunk ? chunk : n - off;
 		need += 4u + 3u + k;
 	}
 	if (R->tx_n - R->tx_at + need > TXQ_N)
 		return false;
-	for (off = 0; off < n; off += 20u) {
-		unsigned k = n - off > 20u ? 20u : n - off;
+	for (off = 0; off < n; off += chunk) {
+		unsigned k = n - off > chunk ? chunk : n - off;
 		uint8_t *f = tx_frame(4, 3u + k);
 		if (!f)
 			return false;

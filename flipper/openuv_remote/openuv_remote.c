@@ -74,10 +74,12 @@ typedef struct {
     uint16_t pal[RP_PALETTE_N];
     uint8_t bits[RP_VIEW_H * (RP_SCREEN_W / 8u)];
     uint8_t half; /* 0 upper, 1 lower */
+    uint8_t display;
     bool invert;
     bool linked;
     bool have_frame;
     bool dirty;
+    unsigned frame_no;
     char status[24];
 } MirrorModel;
 
@@ -100,6 +102,9 @@ typedef struct {
     bool ptt_held;
     uint32_t ptt_sent_ms;
     bool invert;
+    uint8_t display;
+    unsigned frame_no;
+    RpFb fb;
     bool running;
 } App;
 
@@ -110,6 +115,9 @@ static const char* const k_act_id[ActCount] = {
     "none", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
     "star", "hash", "menu", "up", "down", "exit", "vm", "ab", "lamp",
     "ptt1", "ptt2", "upper", "lower", "invert", "settings", "quit"};
+
+static const char* const k_display_id[GRAY_MODE_COUNT] = {"sharp", "dither", "temporal"};
+static const char* const k_display_label[GRAY_MODE_COUNT] = {"Sharp", "Dither", "Temporal"};
 
 static const char* const k_act_label[ActCount] = {
     "None", "Radio 0", "Radio 1", "Radio 2", "Radio 3", "Radio 4",
@@ -127,6 +135,7 @@ static void map_defaults(App* app) {
     app->map[BtnRight] = ActLower;
     app->map[BtnBack] = ActExit;
     app->invert = false;
+    app->display = GRAY_SHARP;
 }
 
 static MapAction action_from_id(const char* id) {
@@ -138,7 +147,7 @@ static MapAction action_from_id(const char* id) {
 
 static void map_load(App* app) {
     File* file;
-    char buf[192];
+    char buf[256];
     size_t n;
     size_t i = 0;
     static const char* const ids[BtnCount] = {"up", "down", "left", "right", "ok", "back"};
@@ -167,6 +176,13 @@ static void map_load(App* app) {
             app->invert = eq[1] == '1';
             continue;
         }
+        if(strcmp(line, "display") == 0) {
+            app->display = GRAY_SHARP;
+            for(uint8_t m = 0; m < GRAY_MODE_COUNT; m++) {
+                if(strcmp(eq + 1, k_display_id[m]) == 0) app->display = m;
+            }
+            continue;
+        }
         for(MapButton b = 0; b < BtnCount; b++) {
             if(strcmp(line, ids[b]) == 0) app->map[b] = action_from_id(eq + 1);
         }
@@ -191,6 +207,11 @@ static void map_save(App* app) {
     }
     {
         int n = snprintf(line, sizeof(line), "invert=%d\n", app->invert ? 1 : 0);
+        storage_file_write(file, line, (size_t)n);
+    }
+    {
+        uint8_t mode = app->display < GRAY_MODE_COUNT ? app->display : GRAY_SHARP;
+        int n = snprintf(line, sizeof(line), "display=%s\n", k_display_id[mode]);
         storage_file_write(file, line, (size_t)n);
     }
     storage_file_close(file);
@@ -249,11 +270,13 @@ static void render_half(App* app) {
         MirrorModel * model,
         {
             if(model->have_frame) {
-                gray_render_half(
+                gray_render_half_mode(
                     model->frame,
                     model->pal,
                     model->invert,
                     model->half ? RP_VIEW_H : 0,
+                    model->display,
+                    model->frame_no,
                     model->bits);
             }
             model->dirty = false;
@@ -262,13 +285,20 @@ static void render_half(App* app) {
     furi_mutex_release(app->mutex);
 }
 
+static void send_view(App* app, uint8_t half) {
+    uint8_t msg[8];
+    send_msg(app, msg, rp_view(msg, sizeof msg, half));
+}
+
 static void apply_local(App* app, MapAction act) {
     if(act == ActUpper || act == ActLower) {
+        uint8_t half = (act == ActLower) ? 1 : 0;
         with_view_model(
             app->mirror,
             MirrorModel * model,
-            { model->half = (act == ActLower) ? 1 : 0; model->dirty = true; },
+            { model->half = half; model->dirty = true; },
             true);
+        send_view(app, half);
         render_half(app);
     } else if(act == ActInvert) {
         app->invert = !app->invert;
@@ -289,7 +319,10 @@ static void on_radio_msg(void* user, const RpMsg* msg) {
     uint8_t out[8];
 
     if(msg->type == RP_HELLO) {
+        uint8_t half = 0;
         send_msg(app, out, rp_ready(out, sizeof out, RP_VERSION));
+        with_view_model(app->mirror, MirrorModel * model, { half = model->half; }, false);
+        send_view(app, half);
         set_status(app, "Linked");
     } else if(msg->type == RP_PALETTE && msg->len == 32) {
         furi_mutex_acquire(app->mutex, FuriWaitForever);
@@ -304,38 +337,37 @@ static void on_radio_msg(void* user, const RpMsg* msg) {
             },
             false);
         furi_mutex_release(app->mutex);
+    } else if(msg->type == RP_FRAME && msg->len == 2u) {
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        rp_fb_on_frame(&app->fb, msg->payload[0], msg->payload[1]);
+        furi_mutex_release(app->mutex);
     } else if(msg->type == RP_TILE && msg->len == 2u + RP_TILE_BYTES) {
-        unsigned index = msg->payload[1];
-        if(index < RP_TILE_COUNT) {
-            unsigned x = (index % RP_TILE_COLS) * RP_TILE_W;
-            unsigned y = (index / RP_TILE_COLS) * RP_TILE_H;
-            furi_mutex_acquire(app->mutex, FuriWaitForever);
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        rp_fb_on_tile(&app->fb, msg->payload[0], msg->payload[1], msg->payload + 2);
+        furi_mutex_release(app->mutex);
+    } else if(msg->type == RP_FRAME_END && msg->len == 3u) {
+        uint16_t crc = (uint16_t)(msg->payload[1] | (msg->payload[2] << 8));
+        bool ok;
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        ok = rp_fb_on_end(&app->fb, msg->payload[0], crc);
+        if(ok) {
             with_view_model(
                 app->mirror,
                 MirrorModel * model,
                 {
-                    uint8_t pixels[RP_TILE_W * RP_TILE_H];
-                    rp_tile_unpack(msg->payload + 2, pixels, RP_TILE_W, 0, 0);
-                    for(unsigned row = 0; row < RP_TILE_H; row++) {
-                        for(unsigned col = 0; col < RP_TILE_W; col += 2u) {
-                            unsigned px = x + col;
-                            uint8_t a = pixels[row * RP_TILE_W + col];
-                            uint8_t b = pixels[row * RP_TILE_W + col + 1u];
-                            model->frame[(y + row) * (RP_SCREEN_W / 2u) + px / 2u] =
-                                (uint8_t)((a << 4) | b);
-                        }
-                    }
+                    memcpy(model->frame, app->fb.committed, RP_FRAME_BYTES);
+                    model->have_frame = true;
+                    model->linked = true;
+                    model->dirty = true;
                 },
                 false);
-            furi_mutex_release(app->mutex);
         }
-    } else if(msg->type == RP_FRAME_END) {
-        with_view_model(
-            app->mirror,
-            MirrorModel * model,
-            { model->have_frame = true; model->linked = true; model->dirty = true; },
-            false);
-        render_half(app);
+        furi_mutex_release(app->mutex);
+        if(ok) {
+            render_half(app);
+        } else {
+            send_msg(app, out, rp_resync(out, sizeof out));
+        }
     } else if(msg->type == RP_PING) {
         send_msg(app, out, rp_pong(out, sizeof out));
     } else if(msg->type == RP_BYE) {
@@ -360,7 +392,10 @@ static void on_ble_sub(bool subscribed, void* context) {
         MirrorModel * model,
         {
             model->linked = subscribed;
-            if(!subscribed) model->have_frame = false;
+            if(!subscribed) {
+                model->have_frame = false;
+                rp_fb_init(&app->fb);
+            }
             snprintf(model->status, sizeof(model->status), "%s", subscribed ? "Linked" : "Waiting");
         },
         true);
@@ -433,6 +468,17 @@ static void tick_cb(void* context) {
         send_key(app, action_key(app->ptt_action), RP_ACT_PRESS);
         app->ptt_sent_ms = furi_get_tick();
     }
+    if(app->display == GRAY_TEMPORAL) {
+        app->frame_no++;
+        with_view_model(
+            app->mirror,
+            MirrorModel * model,
+            {
+                model->frame_no = app->frame_no;
+                model->dirty = true;
+            },
+            false);
+    }
     render_half(app);
 }
 
@@ -451,20 +497,45 @@ static void menu_cb(void* context, uint32_t index) {
         rebuild_buttons(app);
         view_dispatcher_switch_to_view(app->dispatcher, ViewButtons);
     } else if(index == 1) {
+        char label[28];
+        app->display = (uint8_t)((app->display + 1u) % GRAY_MODE_COUNT);
+        with_view_model(
+            app->mirror,
+            MirrorModel * model,
+            {
+                model->display = app->display;
+                model->dirty = true;
+            },
+            true);
+        map_save(app);
+        snprintf(label, sizeof(label), "Display: %s", k_display_label[app->display]);
+        submenu_change_item_label(app->menu, 1, label);
+        render_half(app);
+    } else if(index == 2) {
         app->invert = !app->invert;
         with_view_model(
             app->mirror, MirrorModel * model, { model->invert = app->invert; model->dirty = true; }, true);
         map_save(app);
-        submenu_change_item_label(app->menu, 1, app->invert ? "Invert: on" : "Invert: off");
-    } else if(index == 2) {
+        submenu_change_item_label(app->menu, 2, app->invert ? "Invert: on" : "Invert: off");
+        render_half(app);
+    } else if(index == 3) {
         map_defaults(app);
         map_save(app);
         with_view_model(
-            app->mirror, MirrorModel * model, { model->invert = false; model->dirty = true; }, true);
-        submenu_change_item_label(app->menu, 1, "Invert: off");
-    } else if(index == 3) {
-        view_dispatcher_switch_to_view(app->dispatcher, ViewMirror);
+            app->mirror,
+            MirrorModel * model,
+            {
+                model->invert = false;
+                model->display = GRAY_SHARP;
+                model->dirty = true;
+            },
+            true);
+        submenu_change_item_label(app->menu, 1, "Display: Sharp");
+        submenu_change_item_label(app->menu, 2, "Invert: off");
+        render_half(app);
     } else if(index == 4) {
+        view_dispatcher_switch_to_view(app->dispatcher, ViewMirror);
+    } else if(index == 5) {
         app->running = false;
         view_dispatcher_stop(app->dispatcher);
     }
@@ -527,6 +598,7 @@ int32_t openuv_remote_app(void* arg) {
     app->running = true;
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     rp_stream_init(&app->stream);
+    rp_fb_init(&app->fb);
 
     app->gui = furi_record_open(RECORD_GUI);
     app->bt = furi_record_open(RECORD_BT);
@@ -537,7 +609,7 @@ int32_t openuv_remote_app(void* arg) {
     view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_set_event_callback_context(app->dispatcher, app);
     view_dispatcher_set_navigation_event_callback(app->dispatcher, nav_cb);
-    view_dispatcher_set_tick_event_callback(app->dispatcher, tick_cb, 100);
+    view_dispatcher_set_tick_event_callback(app->dispatcher, tick_cb, 20);
 
     app->mirror = view_alloc();
     view_allocate_model(app->mirror, ViewModelTypeLocking, sizeof(MirrorModel));
@@ -551,6 +623,7 @@ int32_t openuv_remote_app(void* arg) {
         {
             memset(model, 0, sizeof(MirrorModel));
             model->invert = app->invert;
+            model->display = app->display;
             snprintf(model->status, sizeof(model->status), "Waiting");
             for(unsigned i = 0; i < RP_PALETTE_N; i++) model->pal[i] = 0;
             model->pal[2] = 0xFFFF;
@@ -561,10 +634,16 @@ int32_t openuv_remote_app(void* arg) {
     app->menu = submenu_alloc();
     submenu_set_header(app->menu, "OpenUV Remote");
     submenu_add_item(app->menu, "Button map", 0, menu_cb, app);
-    submenu_add_item(app->menu, app->invert ? "Invert: on" : "Invert: off", 1, menu_cb, app);
-    submenu_add_item(app->menu, "Restore defaults", 2, menu_cb, app);
-    submenu_add_item(app->menu, "Back to screen", 3, menu_cb, app);
-    submenu_add_item(app->menu, "Exit", 4, menu_cb, app);
+    {
+        char label[28];
+        uint8_t mode = app->display < GRAY_MODE_COUNT ? app->display : GRAY_SHARP;
+        snprintf(label, sizeof(label), "Display: %s", k_display_label[mode]);
+        submenu_add_item(app->menu, label, 1, menu_cb, app);
+    }
+    submenu_add_item(app->menu, app->invert ? "Invert: on" : "Invert: off", 2, menu_cb, app);
+    submenu_add_item(app->menu, "Restore defaults", 3, menu_cb, app);
+    submenu_add_item(app->menu, "Back to screen", 4, menu_cb, app);
+    submenu_add_item(app->menu, "Exit", 5, menu_cb, app);
     view_set_previous_callback(submenu_get_view(app->menu), menu_back);
     view_dispatcher_add_view(app->dispatcher, ViewMenu, submenu_get_view(app->menu));
 
