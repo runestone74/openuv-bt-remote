@@ -1,6 +1,8 @@
 #include "remote_proto.h"
 
 static void memmove_local(uint8_t *to, const uint8_t *from, unsigned n);
+static void memcpy_local(uint8_t *to, const uint8_t *from, unsigned n);
+static void memset_local(uint8_t *p, uint8_t v, unsigned n);
 
 static void put16(uint8_t *p, uint16_t v)
 {
@@ -61,6 +63,22 @@ static void memmove_local(uint8_t *to, const uint8_t *from, unsigned n)
 		for (i = n; i > 0u; i--)
 			to[i - 1u] = from[i - 1u];
 	}
+}
+
+static void memcpy_local(uint8_t *to, const uint8_t *from, unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		to[i] = from[i];
+}
+
+static void memset_local(uint8_t *p, uint8_t v, unsigned n)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		p[i] = v;
 }
 
 unsigned rp_pack(uint8_t *out, unsigned max, uint8_t type,
@@ -134,9 +152,13 @@ unsigned rp_tile(uint8_t *out, unsigned max, uint8_t seq, uint8_t index,
 	return rp_pack(out, max, RP_TILE, body, sizeof body);
 }
 
-unsigned rp_frame_end(uint8_t *out, unsigned max, uint8_t seq)
+unsigned rp_frame_end(uint8_t *out, unsigned max, uint8_t seq, uint16_t crc)
 {
-	return rp_pack(out, max, RP_FRAME_END, &seq, 1);
+	uint8_t body[3];
+
+	body[0] = seq;
+	put16(body + 1, crc);
+	return rp_pack(out, max, RP_FRAME_END, body, 3);
 }
 
 unsigned rp_key(uint8_t *out, unsigned max, uint8_t key, uint8_t action)
@@ -148,6 +170,17 @@ unsigned rp_key(uint8_t *out, unsigned max, uint8_t key, uint8_t action)
 	body[0] = key;
 	body[1] = action;
 	return rp_pack(out, max, RP_KEY, body, 2);
+}
+
+unsigned rp_view(uint8_t *out, unsigned max, uint8_t half)
+{
+	uint8_t body = half ? 1u : 0u;
+	return rp_pack(out, max, RP_VIEW, &body, 1);
+}
+
+unsigned rp_resync(uint8_t *out, unsigned max)
+{
+	return rp_pack(out, max, RP_RESYNC, 0, 0);
 }
 
 unsigned rp_ping(uint8_t *out, unsigned max)
@@ -168,6 +201,21 @@ unsigned rp_bye(uint8_t *out, unsigned max)
 bool rp_key_allowed(uint8_t key)
 {
 	return key < RP_KEY_COUNT;
+}
+
+uint16_t rp_crc16(const uint8_t *p, unsigned n)
+{
+	uint16_t c = 0xFFFFu;
+	unsigned i, b;
+
+	if (!p)
+		return c;
+	for (i = 0; i < n; i++) {
+		c ^= (uint16_t)p[i] << 8;
+		for (b = 0; b < 8u; b++)
+			c = (c & 0x8000u) ? (uint16_t)((c << 1) ^ 0x1021u) : (uint16_t)(c << 1);
+	}
+	return c;
 }
 
 void rp_tile_pack(const uint8_t *pixels, unsigned stride,
@@ -196,4 +244,68 @@ void rp_tile_unpack(const uint8_t in[RP_TILE_BYTES], uint8_t *pixels,
 			pixels[(y + row) * stride + (x + col + 1u)] = (uint8_t)(v & 0x0Fu);
 		}
 	}
+}
+
+void rp_tile_unpack4(const uint8_t in[RP_TILE_BYTES], uint8_t *frame4,
+                     unsigned index)
+{
+	unsigned x, y, row, col, o = 0;
+
+	if (!in || !frame4 || index >= RP_TILE_COUNT)
+		return;
+	x = (index % RP_TILE_COLS) * RP_TILE_W;
+	y = (index / RP_TILE_COLS) * RP_TILE_H;
+	for (row = 0; row < RP_TILE_H; row++) {
+		for (col = 0; col < RP_TILE_W; col += 2u) {
+			uint8_t v = in[o++];
+			frame4[(y + row) * (RP_SCREEN_W / 2u) + (x + col) / 2u] = v;
+		}
+	}
+}
+
+void rp_fb_init(RpFb *fb)
+{
+	if (!fb)
+		return;
+	memset_local(fb->committed, 0, RP_FRAME_BYTES);
+	memset_local(fb->pending, 0, RP_FRAME_BYTES);
+	fb->seq = 0;
+	fb->assembling = 0;
+	fb->have = 0;
+}
+
+void rp_fb_on_frame(RpFb *fb, uint8_t seq, uint8_t flags)
+{
+	if (!fb)
+		return;
+	fb->seq = seq;
+	fb->assembling = 1;
+	if (flags & RP_FRAME_FULL)
+		memset_local(fb->pending, 0, RP_FRAME_BYTES);
+	else
+		memcpy_local(fb->pending, fb->committed, RP_FRAME_BYTES);
+}
+
+bool rp_fb_on_tile(RpFb *fb, uint8_t seq, uint8_t index,
+                   const uint8_t data[RP_TILE_BYTES])
+{
+	if (!fb || !fb->assembling || seq != fb->seq || index >= RP_TILE_COUNT)
+		return false;
+	rp_tile_unpack4(data, fb->pending, index);
+	return true;
+}
+
+bool rp_fb_on_end(RpFb *fb, uint8_t seq, uint16_t crc)
+{
+	if (!fb || !fb->assembling || seq != fb->seq) {
+		if (fb)
+			fb->assembling = 0;
+		return false;
+	}
+	fb->assembling = 0;
+	if (rp_crc16(fb->pending, RP_FRAME_BYTES) != crc)
+		return false;
+	memcpy_local(fb->committed, fb->pending, RP_FRAME_BYTES);
+	fb->have = 1;
+	return true;
 }

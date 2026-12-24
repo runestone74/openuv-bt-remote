@@ -24,6 +24,7 @@ int  ble_link_state(void);
 bool ble_link_ready(void);
 bool ble_link_send(const uint8_t *msg, unsigned n);
 bool ble_link_recv(RpMsg *msg);
+unsigned ble_link_payload_max(void);
 const char *ble_link_status(void);
 
 #endif

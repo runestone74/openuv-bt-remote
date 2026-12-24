@@ -11,7 +11,7 @@ build/test_host: tests/test_host.c protocol/remote_proto.c protocol/gray.c proto
 	$(CC) $(CFLAGS) -o $@ tests/test_host.c protocol/remote_proto.c protocol/gray.c
 
 flipper:
-	$(MAKE) -C flipper/openuv_remote -f $(HOME)/.ufbt/current/scripts/ufbt/SConstruct 2>/dev/null || ufbt -C flipper/openuv_remote
+	cd flipper/openuv_remote && ufbt
 
 openuv:
 	node tools/build_bt_remote.mjs

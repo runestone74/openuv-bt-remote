@@ -7,7 +7,7 @@ App(
     stack_size=4 * 1024,
     fap_category="Bluetooth",
     fap_description="Bluetooth remote for the OpenUV BT Remote radio app",
-    fap_version="1.0",
+    fap_version="1.1",
     sources=[
         "openuv_remote.c",
         "remote_ble.c",

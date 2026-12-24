@@ -11,7 +11,7 @@
  */
 #include "app/userapp.h"
 
-#define APP_VERSION "1.0"
+#define APP_VERSION "1.1"
 #define APP_BT 1
 #define APP_SYSTEM "1.0.25"
 #define APP_NEEDS "BT_Raw"
@@ -30,7 +30,9 @@ void *memset(void *to, int v, size_t n);
 #define PTT_MAX_MS  60000u
 
 static uint8_t *s_fb;
+static uint8_t *s_snap;
 static uint16_t s_crc[RP_TILE_COUNT];
+static uint16_t s_snap_crc[RP_TILE_COUNT];
 static uint16_t s_pal[RP_PALETTE_N];
 static uint8_t  s_seq;
 static uint8_t  s_tile;
@@ -42,10 +44,14 @@ static uint8_t  s_ndig;
 static uint8_t  s_dirty;
 static uint8_t  s_blit_row;
 static uint8_t  s_remote_tx;
+static uint8_t  s_view;
+static uint8_t  s_order[RP_TILE_COUNT];
+static uint16_t s_frame_crc;
 static uint32_t s_ping_ms;
 static uint32_t s_ptt_ms;
 static uint32_t s_tx_ms;
 static uint32_t s_draw_ms;
+static uint32_t s_full_ms;
 static char     s_status[22];
 
 static const uint16_t PAL[RP_PALETTE_N] = {
@@ -177,13 +183,18 @@ static void fb_text(unsigned x, unsigned y, const char *s, uint8_t idx, unsigned
 	}
 }
 
-static uint8_t fb_index(unsigned x, unsigned y)
+static uint8_t fb_index_in(const uint8_t *fb, unsigned x, unsigned y)
 {
-	uint8_t packed = s_fb[y * FB_STRIDE + x / 2u];
+	uint8_t packed = fb[y * FB_STRIDE + x / 2u];
 	return (x & 1u) ? (uint8_t)(packed & 0x0Fu) : (uint8_t)(packed >> 4);
 }
 
-static void tile_bytes(unsigned index, uint8_t tile[RP_TILE_BYTES])
+static uint8_t fb_index(unsigned x, unsigned y)
+{
+	return fb_index_in(s_fb, x, y);
+}
+
+static void tile_bytes_in(const uint8_t *fb, unsigned index, uint8_t tile[RP_TILE_BYTES])
 {
 	unsigned x0 = (index % RP_TILE_COLS) * RP_TILE_W;
 	unsigned y0 = (index / RP_TILE_COLS) * RP_TILE_H;
@@ -191,22 +202,49 @@ static void tile_bytes(unsigned index, uint8_t tile[RP_TILE_BYTES])
 
 	for (y = 0; y < RP_TILE_H; y++)
 		for (x = 0; x < RP_TILE_W; x += 2u)
-			tile[o++] = (uint8_t)((fb_index(x0 + x, y0 + y) << 4) |
-			                      fb_index(x0 + x + 1u, y0 + y));
+			tile[o++] = (uint8_t)((fb_index_in(fb, x0 + x, y0 + y) << 4) |
+			                      fb_index_in(fb, x0 + x + 1u, y0 + y));
 }
 
-static uint16_t tile_crc(unsigned index)
+static uint16_t tile_crc_in(const uint8_t *fb, unsigned index)
 {
 	uint8_t tile[RP_TILE_BYTES];
 	unsigned i;
 	uint16_t c = 0xFFFFu;
 
-	tile_bytes(index, tile);
+	tile_bytes_in(fb, index, tile);
 	for (i = 0; i < RP_TILE_BYTES; i++) {
 		c ^= tile[i];
 		c = (uint16_t)((c << 5) | (c >> 11));
 	}
 	return c;
+}
+
+static unsigned text_len(const char *s)
+{
+	unsigned n = 0;
+	while (s && s[n])
+		n++;
+	return n;
+}
+
+static unsigned fit_scale(const char *s, unsigned want)
+{
+	unsigned n = text_len(s);
+	unsigned scale = want;
+
+	if (!n)
+		return 1;
+	while (scale > 1u && n * 6u * scale > RP_SCREEN_W)
+		scale--;
+	return scale;
+}
+
+static void fb_text_center(unsigned y, const char *s, uint8_t idx, unsigned scale)
+{
+	unsigned w = text_len(s) * 6u * scale;
+	unsigned x = w < RP_SCREEN_W ? (RP_SCREEN_W - w) / 2u : 0;
+	fb_text(x, y, s, idx, scale);
 }
 
 static void put_u(char *b, unsigned v, unsigned digits)
@@ -258,22 +296,57 @@ static void draw_ui(void)
 	put_u(line, mhz, 3);
 	line[3] = '.';
 	put_u(line + 4, khz, 3);
-	fb_text(8, 30, line, 2, 2);
 
 	if (s_ndig) {
 		unsigned i;
+		fb_text(8, 30, line, 2, 2);
 		for (i = 0; i < s_ndig; i++)
 			line[i] = (char)('0' + s_digits[i]);
 		line[s_ndig] = 0;
 		fb_text(8, 48, line, 9, 1);
-	} else if (ch >= 0) {
-		fb_text(4, 48, "CH", 3, 1);
-		put_u(line, (unsigned)(ch + 1), 3);
-		fb_text(20, 48, line, 6, 1);
-		if (name && name[0])
-			fb_text(44, 48, name, 6, 1);
+	} else if (APP_ChannelMode() && ch >= 0) {
+		char sub[22];
+		unsigned scale;
+
+		/* Memory mode: the channel name is the large primary text. */
+		if (name && name[0]) {
+			scale = fit_scale(name, 2);
+			fb_text_center(scale == 2u ? 26 : 28, name, 2, scale);
+		} else {
+			char chline[8];
+			chline[0] = 'C';
+			chline[1] = 'H';
+			chline[2] = ' ';
+			put_u(chline + 3, (unsigned)(ch + 1), 3);
+			scale = fit_scale(chline, 2);
+			fb_text_center(26, chline, 2, scale);
+		}
+		sub[0] = 'C';
+		sub[1] = 'H';
+		sub[2] = ' ';
+		put_u(sub + 3, (unsigned)(ch + 1), 3);
+		sub[6] = ' ';
+		sub[7] = ' ';
+		sub[8] = line[0];
+		sub[9] = line[1];
+		sub[10] = line[2];
+		sub[11] = line[3];
+		sub[12] = line[4];
+		sub[13] = line[5];
+		sub[14] = line[6];
+		sub[15] = 0;
+		fb_text_center(48, sub, 6, 1);
 	} else {
-		fb_text(4, 48, "VFO", 3, 1);
+		fb_text(8, 30, line, 2, 2);
+		if (ch >= 0) {
+			fb_text(4, 48, "CH", 3, 1);
+			put_u(line, (unsigned)(ch + 1), 3);
+			fb_text(20, 48, line, 6, 1);
+			if (name && name[0])
+				fb_text(44, 48, name, 6, 1);
+		} else {
+			fb_text(4, 48, "VFO", 3, 1);
+		}
 	}
 
 	fb_fill(0, 63, 128, 1, 4);
@@ -447,49 +520,73 @@ static void send_palette(void)
 	ble_link_send(msg, rp_palette(msg, sizeof msg, s_pal));
 }
 
+static void build_tile_order(void)
+{
+	unsigned i, n = 0;
+	unsigned first = s_view ? RP_HALF_TILES : 0;
+	unsigned second = s_view ? 0 : RP_HALF_TILES;
+
+	for (i = 0; i < RP_HALF_TILES; i++)
+		s_order[n++] = (uint8_t)(first + i);
+	for (i = 0; i < RP_HALF_TILES; i++)
+		s_order[n++] = (uint8_t)(second + i);
+}
+
 static void pump_screen(void)
 {
 	uint8_t msg[80];
 	unsigned n;
+	unsigned i;
 
-	if (!ble_link_ready() || !s_fb)
+	if (!ble_link_ready() || !s_fb || !s_snap)
 		return;
+
 	if (!s_sending) {
-		unsigned i;
-		uint8_t any = s_need_full;
-		for (i = 0; !any && i < RP_TILE_COUNT; i++)
-			any = tile_crc(i) != s_crc[i];
+		uint8_t any;
+		if (gAppsUptimeMs >= s_full_ms)
+			s_need_full = 1;
+		any = s_need_full;
+		memcpy(s_snap, s_fb, RP_FRAME_BYTES);
+		for (i = 0; i < RP_TILE_COUNT; i++) {
+			s_snap_crc[i] = tile_crc_in(s_snap, i);
+			if (!any && s_snap_crc[i] != s_crc[i])
+				any = 1;
+		}
 		if (!any)
 			return;
+		s_frame_crc = rp_crc16(s_snap, RP_FRAME_BYTES);
 		s_seq++;
-		n = rp_frame(msg, sizeof msg, s_seq, s_need_full ? 1 : 0);
-		if (!ble_link_send(msg, n))
+		n = rp_frame(msg, sizeof msg, s_seq, s_need_full ? RP_FRAME_FULL : 0);
+		if (!n || !ble_link_send(msg, n))
 			return;
 		s_sending = 1;
 		s_tile = 0;
+		build_tile_order();
 	}
+
+	/* Queue as many snapshot tiles as the BLE TX buffer will take this tick. */
 	while (s_tile < RP_TILE_COUNT) {
-		uint16_t crc = tile_crc(s_tile);
-		if (!s_need_full && crc == s_crc[s_tile]) {
+		unsigned index = s_order[s_tile];
+		uint8_t tile[RP_TILE_BYTES];
+
+		if (!s_need_full && s_snap_crc[index] == s_crc[index]) {
 			s_tile++;
 			continue;
 		}
-		{
-			uint8_t tile[RP_TILE_BYTES];
-			tile_bytes(s_tile, tile);
-			n = rp_tile(msg, sizeof msg, s_seq, s_tile, tile);
-			if (!ble_link_send(msg, n))
-				return;
-			s_crc[s_tile] = crc;
-			s_tile++;
+		tile_bytes_in(s_snap, index, tile);
+		n = rp_tile(msg, sizeof msg, s_seq, (uint8_t)index, tile);
+		if (!n || !ble_link_send(msg, n))
 			return;
-		}
+		s_tile++;
 	}
-	n = rp_frame_end(msg, sizeof msg, s_seq);
-	if (ble_link_send(msg, n)) {
-		s_sending = 0;
-		s_need_full = 0;
-	}
+	n = rp_frame_end(msg, sizeof msg, s_seq, s_frame_crc);
+	if (!ble_link_send(msg, n))
+		return;
+	for (i = 0; i < RP_TILE_COUNT; i++)
+		s_crc[i] = s_snap_crc[i];
+	s_sending = 0;
+	s_need_full = 0;
+	s_full_ms = gAppsUptimeMs + 2000u;
 }
 
 static void on_remote(const RpMsg *msg)
@@ -514,6 +611,11 @@ static void on_remote(const RpMsg *msg)
 				k = KEY_LONG(k);
 			handle_key(k, true);
 		}
+	} else if (msg->type == RP_VIEW && msg->len == 1u) {
+		s_view = msg->payload[0] ? 1u : 0u;
+	} else if (msg->type == RP_RESYNC) {
+		s_need_full = 1;
+		s_sending = 0;
 	} else if (msg->type == RP_PING) {
 		uint8_t out[8];
 		ble_link_send(out, rp_pong(out, sizeof out));
@@ -530,10 +632,15 @@ static void enter(void)
 	s_fb = SCRATCH_Get(&len);
 	if (!s_fb || len < RP_FRAME_BYTES) {
 		s_fb = 0;
+		s_snap = 0;
 		return;
 	}
+	s_snap = (len >= RP_FRAME_BYTES * 2u) ? (s_fb + RP_FRAME_BYTES) : s_fb;
 	memset(s_fb, 0, RP_FRAME_BYTES);
+	if (s_snap != s_fb)
+		memset(s_snap, 0, RP_FRAME_BYTES);
 	memset(s_crc, 0, sizeof s_crc);
+	memset(s_snap_crc, 0, sizeof s_snap_crc);
 	memcpy(s_pal, PAL, sizeof s_pal);
 	s_seq = 0;
 	s_sending = 0;
@@ -542,8 +649,10 @@ static void enter(void)
 	s_status[0] = 0;
 	s_was_ready = 0;
 	s_remote_tx = 0;
+	s_view = 0;
 	s_ping_ms = gAppsUptimeMs + 2000u;
 	s_draw_ms = gAppsUptimeMs + 250u;
+	s_full_ms = gAppsUptimeMs + 2000u;
 	if (!ble_link_start())
 		set_status("NO BLE SCAN");
 	draw_ui();
@@ -557,6 +666,7 @@ static void leave(void)
 		ble_link_send(msg, rp_bye(msg, sizeof msg));
 	ble_link_stop();
 	s_fb = 0;
+	s_snap = 0;
 }
 
 static AppsResult_t key(KEY_Code_t k)
